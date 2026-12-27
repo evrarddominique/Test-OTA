@@ -1,0 +1,207 @@
+/* ============================================================================
+   Test_OTA : exemple simple de mise à jour à distance par Internet
+   Cartes   : ESP32 WROOM, ESP32-C3, ESP8266 (D1 Mini / D1 Mini Pro)
+
+   Principe :
+     1. L'ESP affiche une petite page web avec sa version et un bouton.
+     2. Au clic, il lit "version.txt" sur GitHub.
+     3. Si la version est différente de la sienne, il télécharge le .bin
+        prévu pour SA carte, l'installe et redémarre.
+
+   Bibliothèque à installer : "WiFiManager" (auteur : tzapu)
+
+   IMPORTANT : ne jamais écrire de mot de passe dans ce fichier. Le .bin est
+   publié sur Internet, et un mot de passe y serait lisible. C'est pour cela
+   que le WiFi se règle avec WiFiManager et reste dans la mémoire de l'ESP.
+   ========================================================================== */
+
+// ---------------------------------------------------------------------------
+// 1) CE QUE TU MODIFIES
+// ---------------------------------------------------------------------------
+
+// Version de ce programme : à changer à chaque nouvelle publication
+#define VERSION_LOCALE  "1.0.2"
+
+// Couleur de fond de la page : change-la aussi, pour VOIR la mise à jour
+#define COULEUR_PAGE    "#cfe8ff"      // bleu clair (essai 1.1.0 : "#d4f7d4", vert)
+//#define COULEUR_PAGE    "#d4f7d4"      // bleu clair (essai 1.1.0 : "#d4f7d4", vert)
+
+// Adresse du dépôt GitHub (garder le "/" à la fin)
+#define URL_BASE  "https://raw.githubusercontent.com/evrarddominique/Test-OTA/main/"
+
+// ---------------------------------------------------------------------------
+// 2) ADAPTATION AUTOMATIQUE À LA CARTE
+// ---------------------------------------------------------------------------
+#include <Arduino.h>
+#include <WiFiManager.h>
+
+#if defined(ESP8266)
+  #include <ESP8266WiFi.h>
+  #include <ESP8266WebServer.h>
+  #include <ESP8266HTTPClient.h>
+  #include <ESP8266httpUpdate.h>
+  #include <WiFiClientSecure.h>
+  ESP8266WebServer serveur(80);
+  #define MISE_A_JOUR   ESPhttpUpdate
+  #define NOM_CARTE     "ESP8266"
+  #define FICHIER_BIN   "firmware-esp8266.bin"
+#elif defined(ESP32)
+  #include <WiFi.h>
+  #include <WebServer.h>
+  #include <HTTPClient.h>
+  #include <HTTPUpdate.h>
+  #include <WiFiClientSecure.h>
+  WebServer serveur(80);
+  #define MISE_A_JOUR   httpUpdate
+  #if defined(CONFIG_IDF_TARGET_ESP32C3)
+    #define NOM_CARTE   "ESP32-C3"
+    #define FICHIER_BIN "firmware-esp32c3.bin"
+  #elif defined(CONFIG_IDF_TARGET_ESP32)
+    #define NOM_CARTE   "ESP32"
+    #define FICHIER_BIN "firmware-esp32.bin"
+  #else
+    #error "Carte non prévue : ajouter ici son nom et son fichier .bin"
+  #endif
+#else
+  #error "Choisir une carte ESP32 ou ESP8266 dans le menu Outils"
+#endif
+
+// ---------------------------------------------------------------------------
+// 3) VARIABLES
+// ---------------------------------------------------------------------------
+bool   majDemandee = false;                  // passe à true au clic sur le bouton
+String message     = "Aucune vérification depuis le démarrage.";
+
+// Affiche un message sur le port série ET le garde pour la page web
+void noter(const String &texte) {
+  message = texte;
+  Serial.println("[OTA] " + texte);
+}
+
+// ---------------------------------------------------------------------------
+// 4) MISE À JOUR
+// ---------------------------------------------------------------------------
+
+// Lit version.txt sur GitHub. Renvoie une chaîne vide en cas d'échec.
+String lireVersionDistante() {
+  WiFiClientSecure client;
+  client.setInsecure();          // essai seulement : certificat non vérifié
+  HTTPClient http;
+  String version = "";
+
+  if (!http.begin(client, String(URL_BASE) + "version.txt")) {
+    noter("Adresse de version.txt invalide.");
+    return version;
+  }
+
+  int code = http.GET();
+  if (code == 200) {
+    version = http.getString();
+    version.trim();              // enlève espaces et retours à la ligne
+    if (version.length() == 0) noter("version.txt est vide.");
+  } else {
+    noter("Lecture de version.txt impossible, code " + String(code));
+  }
+  http.end();
+  return version;
+}
+
+void verifierEtMettreAJour() {
+  noter("Vérification en cours...");
+
+  String distante = lireVersionDistante();
+  if (distante.length() == 0) return;        // l'erreur est déjà notée
+
+  if (distante == VERSION_LOCALE) {
+    noter("Déjà à jour (version " + distante + ").");
+    return;
+  }
+
+  noter("Version " + distante + " trouvée, téléchargement de " FICHIER_BIN);
+
+  WiFiClientSecure client;
+  client.setInsecure();          // essai seulement : certificat non vérifié
+
+  // Si tout va bien, l'ESP redémarre ici et la suite n'est jamais exécutée.
+  // En cas d'échec du téléchargement, l'ancienne version continue de tourner.
+  t_httpUpdate_return resultat =
+      MISE_A_JOUR.update(client, String(URL_BASE) + FICHIER_BIN);
+
+  if (resultat == HTTP_UPDATE_FAILED) {
+    noter("Échec : " + MISE_A_JOUR.getLastErrorString() +
+          " (" + String(MISE_A_JOUR.getLastError()) + ")");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5) PAGES WEB
+// ---------------------------------------------------------------------------
+void pageAccueil() {
+  String h = "<!DOCTYPE html><html lang='fr'><head><meta charset='utf-8'>"
+             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+             "<title>Test OTA</title></head>"
+             "<body style='font-family:sans-serif;text-align:center;"
+             "padding:30px;background:" COULEUR_PAGE "'>";
+  h += "<h1>Test OTA</h1>";
+  h += "<p>Carte : <b>" NOM_CARTE "</b></p>";
+  h += "<p>Version installée : <b>" VERSION_LOCALE "</b></p>";
+  h += "<p>" + message + "</p>";
+  h += "<form method='POST' action='/maj'>"
+       "<button style='font-size:1.2em;padding:15px'>"
+       "Vérifier les mises à jour</button></form>";
+  h += "</body></html>";
+  serveur.sendHeader("Cache-Control", "no-store");   // toujours une page fraîche
+  serveur.send(200, "text/html", h);
+}
+
+void pageMaj() {
+  // On répond d'abord au navigateur ; le travail se fait ensuite dans loop()
+  serveur.send(200, "text/html",
+    "<!DOCTYPE html><html lang='fr'><head><meta charset='utf-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<meta http-equiv='refresh' content='45;url=/'></head>"
+    "<body style='font-family:sans-serif;text-align:center;padding:30px'>"
+    "<h2>Vérification lancée</h2>"
+    "<p>Ne pas couper l'alimentation. Retour automatique dans 45 secondes.</p>"
+    "</body></html>");
+  majDemandee = true;
+}
+
+// ---------------------------------------------------------------------------
+// 6) DÉMARRAGE ET BOUCLE
+// ---------------------------------------------------------------------------
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("\nTest OTA, carte " NOM_CARTE ", version " VERSION_LOCALE);
+
+  // Premier démarrage : l'ESP crée le réseau WiFi "ESP-Test-OTA".
+  // S'y connecter avec le téléphone pour choisir le WiFi de la maison.
+  WiFi.mode(WIFI_STA);
+  WiFiManager wm;
+  wm.setConfigPortalTimeout(180);            // 3 minutes, puis nouvel essai
+  if (!wm.autoConnect("ESP-Test-OTA")) {
+    Serial.println("Pas de WiFi, redémarrage");
+    ESP.restart();
+  }
+
+  serveur.on("/", HTTP_GET, pageAccueil);
+  serveur.on("/maj", HTTP_POST, pageMaj);
+  serveur.begin();
+
+  Serial.print("Page web : http://");
+  Serial.println(WiFi.localIP());
+}
+
+void loop() {
+  serveur.handleClient();
+
+  if (majDemandee) {
+    majDemandee = false;
+    delay(500);                              // laisse partir la réponse web
+    verifierEtMettreAJour();
+  }
+
+  // >>> Le programme normal (volets, garage...) viendrait ici <<<
+  delay(2);
+}
